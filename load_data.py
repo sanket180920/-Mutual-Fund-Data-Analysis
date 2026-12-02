@@ -1,150 +1,342 @@
 
+"""
+Data Loading Script
+Project: Mutual Fund Data Analysis
+Company: Bluestock Fintech Pvt Ltd
+
+Loads cleaned CSV datasets into the SQLite database.
+"""
+
+import logging
+from pathlib import Path
+
 import pandas as pd
 from sqlalchemy import create_engine
 
-# Connect to SQLite Database
-engine = create_engine("sqlite:///bluestock_mf.db")
 
-# Step 1: Clear old records (if script is run again)
-with engine.begin() as conn:
-    conn.exec_driver_sql("DELETE FROM fact_nav")
-    conn.exec_driver_sql("DELETE FROM fact_transactions")
-    conn.exec_driver_sql("DELETE FROM fact_performance")
-    conn.exec_driver_sql("DELETE FROM fact_aum")
-    conn.exec_driver_sql("DELETE FROM dim_date")
-    conn.exec_driver_sql("DELETE FROM dim_fund")
+# --------------------------------------------------
+# 1. PROJECT CONFIGURATION
+# --------------------------------------------------
 
-print("Old records cleared!")
+BASE_DIR = Path(__file__).resolve().parent
+PROCESSED_DIR = BASE_DIR / "data" / "processed"
+DB_PATH = BASE_DIR / "bluestock_mf.db"
 
-# Step 2: Load Fund Master
-fund = pd.read_csv("data/processed/fund_master_cleaned.csv")
+engine = create_engine(
+    f"sqlite:///{DB_PATH.as_posix()}"
+)
 
-fund_dim = fund[
-    [
-        "amfi_code",
-        "fund_house",
-        "scheme_name",
-        "category",
-        "sub_category",
-        "plan",
-        "risk_category"
+
+# --------------------------------------------------
+# 2. LOGGING CONFIGURATION
+# --------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s: %(message)s"
+)
+
+logger = logging.getLogger(__name__)
+
+
+# --------------------------------------------------
+# 3. CSV READING FUNCTION
+# --------------------------------------------------
+
+def read_dataset(filename, required_columns=None):
+    """Read a cleaned CSV and validate its columns."""
+
+    file_path = PROCESSED_DIR / filename
+
+    if not file_path.exists():
+        raise FileNotFoundError(
+            f"Required CSV file not found: {file_path}"
+        )
+
+    df = pd.read_csv(file_path, low_memory=False)
+
+    if required_columns:
+        missing_columns = [
+            col for col in required_columns
+            if col not in df.columns
+        ]
+
+        if missing_columns:
+            raise ValueError(
+                f"{filename} is missing columns: {missing_columns}"
+            )
+
+    logger.info(
+        "Loaded %s | Rows: %d | Columns: %d",
+        filename,
+        df.shape[0],
+        df.shape[1]
+    )
+
+    return df
+
+
+# --------------------------------------------------
+# 4. PREPARE DATASETS
+# --------------------------------------------------
+
+def prepare_datasets():
+    """Read and prepare all datasets before database loading."""
+
+    logger.info("Preparing cleaned datasets.")
+
+    # Fund Master
+    fund = read_dataset(
+        "fund_master_cleaned.csv",
+        [
+            "amfi_code",
+            "fund_house",
+            "scheme_name",
+            "category",
+            "sub_category",
+            "plan",
+            "risk_category"
+        ]
+    )
+
+    fund_dim = fund[
+        [
+            "amfi_code",
+            "fund_house",
+            "scheme_name",
+            "category",
+            "sub_category",
+            "plan",
+            "risk_category"
+        ]
+    ].copy()
+
+    # NAV History
+    nav = read_dataset(
+        "nav_history_cleaned.csv",
+        ["amfi_code", "date", "nav"]
+    )
+
+    nav["date"] = pd.to_datetime(
+        nav["date"],
+        errors="coerce"
+    )
+
+    if nav["date"].isna().any():
+        raise ValueError("Invalid dates found in NAV History.")
+
+    nav["date_id"] = (
+        nav["date"].dt.strftime("%Y%m%d").astype(int)
+    )
+
+    # AUM Data
+    aum = read_dataset(
+        "aum_by_fund_house_cleaned.csv",
+        [
+            "date",
+            "fund_house",
+            "aum_lakh_crore",
+            "aum_crore",
+            "num_schemes"
+        ]
+    )
+
+    aum["date"] = pd.to_datetime(
+        aum["date"],
+        errors="coerce"
+    )
+
+    if aum["date"].isna().any():
+        raise ValueError("Invalid dates found in AUM Data.")
+
+    aum["date_id"] = (
+        aum["date"].dt.strftime("%Y%m%d").astype(int)
+    )
+
+    # Create Date Dimension
+    all_dates = pd.concat(
+        [nav["date"], aum["date"]],
+        ignore_index=True
+    ).drop_duplicates().sort_values()
+
+    date_dim = pd.DataFrame({
+        "date_id": all_dates.dt.strftime("%Y%m%d").astype(int),
+        "full_date": all_dates.dt.strftime("%Y-%m-%d"),
+        "year": all_dates.dt.year,
+        "month": all_dates.dt.month,
+        "quarter": all_dates.dt.quarter
+    })
+
+    date_dim = date_dim[
+        ["date_id", "full_date", "year", "month", "quarter"]
     ]
-]
 
-fund_dim.to_sql("dim_fund", engine, if_exists="append", index=False)
+    # NAV Fact
+    nav_fact = nav[
+        ["amfi_code", "date_id", "nav"]
+    ].copy()
 
-print("Fund Master Loaded!")
+    # Investor Transactions
+    transactions = read_dataset(
+        "investor_transactions_cleaned.csv"
+    )
 
-# Step 3: Load NAV History
-nav = pd.read_csv("data/processed/nav_history_cleaned.csv")
+    # Scheme Performance
+    performance = read_dataset(
+        "scheme_performance_cleaned.csv",
+        [
+            "amfi_code",
+            "return_1yr_pct",
+            "return_3yr_pct",
+            "return_5yr_pct",
+            "benchmark_3yr_pct",
+            "alpha",
+            "beta",
+            "sharpe_ratio",
+            "sortino_ratio",
+            "std_dev_ann_pct",
+            "max_drawdown_pct",
+            "aum_crore",
+            "expense_ratio_pct",
+            "morningstar_rating",
+            "risk_grade"
+        ]
+    )
 
-nav["date"] = pd.to_datetime(nav["date"])
-nav["date_id"] = nav["date"].dt.strftime("%Y%m%d").astype(int)
+    performance_fact = performance[
+        [
+            "amfi_code",
+            "return_1yr_pct",
+            "return_3yr_pct",
+            "return_5yr_pct",
+            "benchmark_3yr_pct",
+            "alpha",
+            "beta",
+            "sharpe_ratio",
+            "sortino_ratio",
+            "std_dev_ann_pct",
+            "max_drawdown_pct",
+            "aum_crore",
+            "expense_ratio_pct",
+            "morningstar_rating",
+            "risk_grade"
+        ]
+    ].copy()
 
-# Step 4: Load AUM Data
-aum = pd.read_csv("data/processed/aum_by_fund_house_cleaned.csv")
+    # AUM Fact
+    aum_fact = aum[
+        [
+            "date_id",
+            "fund_house",
+            "aum_lakh_crore",
+            "aum_crore",
+            "num_schemes"
+        ]
+    ].copy()
 
-aum["date"] = pd.to_datetime(aum["date"])
-aum["date_id"] = aum["date"].dt.strftime("%Y%m%d").astype(int)
+    datasets = {
+        "dim_fund": fund_dim,
+        "dim_date": date_dim,
+        "fact_nav": nav_fact,
+        "fact_transactions": transactions,
+        "fact_performance": performance_fact,
+        "fact_aum": aum_fact
+    }
 
-# Step 5: Create Date Dimension
-all_dates = pd.concat([
-    nav["date"],
-    aum["date"]
-]).drop_duplicates().sort_values()
+    return datasets
 
-date_dim = pd.DataFrame({
-    "full_date": all_dates.dt.strftime("%Y-%m-%d")
-})
 
-date_dim["date_id"] = all_dates.dt.strftime("%Y%m%d").astype(int).values
-date_dim["year"] = all_dates.dt.year.values
-date_dim["month"] = all_dates.dt.month.values
-date_dim["quarter"] = all_dates.dt.quarter.values
+# --------------------------------------------------
+# 5. LOAD DATA INTO SQLITE
+# --------------------------------------------------
 
-date_dim = date_dim[
-    ["date_id", "full_date", "year", "month", "quarter"]
-]
+def load_into_database(datasets):
+    """Clear old records and load new data in one transaction."""
 
-date_dim.to_sql("dim_date", engine, if_exists="append", index=False)
+    logger.info("Starting SQLite database loading.")
 
-print("Date Dimension Loaded!")
-
-# Step 6: Load NAV Fact Table
-nav_fact = nav[
-    ["amfi_code", "date_id", "nav"]
-]
-
-nav_fact.to_sql("fact_nav", engine, if_exists="append", index=False)
-
-print("NAV Data Loaded!")
-
-# Step 7: Load Investor Transactions
-transactions = pd.read_csv(
-    "data/processed/investor_transactions_cleaned.csv"
-)
-
-transactions.to_sql(
-    "fact_transactions",
-    engine,
-    if_exists="append",
-    index=False
-)
-
-print("Investor Transactions Loaded!")
-
-# Step 8: Load Scheme Performance
-performance = pd.read_csv(
-    "data/processed/scheme_performance_cleaned.csv"
-)
-
-performance_fact = performance[
-    [
-        "amfi_code",
-        "return_1yr_pct",
-        "return_3yr_pct",
-        "return_5yr_pct",
-        "benchmark_3yr_pct",
-        "alpha",
-        "beta",
-        "sharpe_ratio",
-        "sortino_ratio",
-        "std_dev_ann_pct",
-        "max_drawdown_pct",
-        "aum_crore",
-        "expense_ratio_pct",
-        "morningstar_rating",
-        "risk_grade"
+    # Child/fact tables are cleared before dimension tables.
+    delete_order = [
+        "fact_nav",
+        "fact_transactions",
+        "fact_performance",
+        "fact_aum",
+        "dim_date",
+        "dim_fund"
     ]
-]
 
-performance_fact.to_sql(
-    "fact_performance",
-    engine,
-    if_exists="append",
-    index=False
-)
+    with engine.begin() as connection:
 
-print("Scheme Performance Loaded!")
+        # Clear previous records
+        for table in delete_order:
+            connection.exec_driver_sql(
+                f"DELETE FROM {table}"
+            )
 
-# Step 9: Load AUM Fact Table
-aum_fact = aum[
-    [
-        "date_id",
-        "fund_house",
-        "aum_lakh_crore",
-        "aum_crore",
-        "num_schemes"
-    ]
-]
+        logger.info("Old database records cleared.")
 
-aum_fact.to_sql(
-    "fact_aum",
-    engine,
-    if_exists="append",
-    index=False
-)
+        # Load dimension tables first
+        load_order = [
+            "dim_fund",
+            "dim_date",
+            "fact_nav",
+            "fact_transactions",
+            "fact_performance",
+            "fact_aum"
+        ]
 
-print("AUM Data Loaded!")
+        for table in load_order:
 
-print("\nAll Required Data Loaded Successfully!")
+            df = datasets[table]
+
+            df.to_sql(
+                table,
+                connection,
+                if_exists="append",
+                index=False
+            )
+
+            logger.info(
+                "%s loaded successfully | Rows: %d",
+                table,
+                len(df)
+            )
+
+    logger.info(
+        "All datasets loaded successfully into SQLite."
+    )
+
+
+# --------------------------------------------------
+# 6. MAIN FUNCTION
+# --------------------------------------------------
+
+def main():
+    """Execute the complete database loading process."""
+
+    try:
+        logger.info("=" * 60)
+        logger.info("MUTUAL FUND DATABASE LOADING STARTED")
+        logger.info("=" * 60)
+
+        if not PROCESSED_DIR.exists():
+            raise FileNotFoundError(
+                f"Processed folder not found: {PROCESSED_DIR}"
+            )
+
+        datasets = prepare_datasets()
+
+        load_into_database(datasets)
+
+        logger.info("DATABASE LOADING COMPLETED SUCCESSFULLY.")
+
+    except Exception:
+        logger.exception("Database loading failed.")
+        raise
+
+    finally:
+        engine.dispose()
+
+
+if __name__ == "__main__":
+    main()
